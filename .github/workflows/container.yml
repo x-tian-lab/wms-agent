@@ -1,0 +1,19 @@
+name: Container self-check
+"on": [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build runtime image
+        run: docker build --pull -t wms-container-check .
+      - name: Verify runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python wms-container-check -c "from app.storage import initialize; initialize(); from app.main import app; import cryptography; assert app.title == 'WMS Agent'; print('Offline container imports and SQLite initialization passed')"

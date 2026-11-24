@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+# Filename checks also reject empty secrets and opaque database/backup files.
+git -c safe.directory="$PWD" diff --cached --name-only --diff-filter=ACMRT | while IFS= read -r name; do
+  case "$name" in
+    .env.example|*/.env.example|.env.sample|*/.env.sample|.env.template|*/.env.template|src/main/resources/schema.sql) continue ;;
+  esac
+  case "/$name" in
+    */.env|*/.env.*|*/secrets.json|*/credentials.json|*/client.cnf|*/.netrc|*/.npmrc|*/.pypirc|*/.my.cnf|*/.mylogin.cnf|*/.pgpass|*/id_rsa|*/id_ed25519|*/.local/*|*/.backups/*|*/data/*|*.db|*.sqlite|*.sqlite3|*.pem|*.key|*.p12|*.pfx|*.jks|*.zip|*.7z|*.dump|*.bak|*.backup|*.sql|*.tfstate)
+      echo "Commit blocked: private configuration, data or archive filename. Remove it from the index." >&2
+      exit 1 ;;
+  esac
+done
+if command -v gitleaks >/dev/null 2>&1; then
+  scanner=gitleaks
+elif [ -f ../../.tools/security/gitleaks.exe ]; then
+  scanner=../../.tools/security/gitleaks.exe
+else
+  echo "Commit blocked: install Gitleaks v8.30.1 to run the local secret scan." >&2
+  exit 1
+fi
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" "$scanner" git . --pre-commit --staged --redact=100 --no-banner --ignore-gitleaks-allow
