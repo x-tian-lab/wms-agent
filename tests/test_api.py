@@ -3,8 +3,11 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-folder = tempfile.TemporaryDirectory(prefix="wms-agent-test-")
-os.environ["AGENT_DATABASE_URL"] = "sqlite:///" + str(Path(folder.name)/"test.db").replace("\\", "/")
+if "AGENT_DATABASE_URL" not in os.environ:
+    folder = tempfile.TemporaryDirectory(prefix="wms-agent-test-")
+    os.environ["AGENT_DATABASE_URL"] = "sqlite:///" + str(Path(folder.name) / "test.db").replace("\\", "/")
+else:
+    folder = None
 os.environ["LLM_MODE"] = "offline"
 
 from fastapi.testclient import TestClient

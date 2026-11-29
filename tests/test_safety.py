@@ -30,18 +30,26 @@ class DraftModel(ScriptedModel):
 def test_proposal_requires_user_confirmation_and_request_retry_is_replayed():
     writes=[]
     async def business(self,method,path,**kwargs):
+        if path=='/api/auth/me':
+            identity=await fake_request(self,method,path,**kwargs)
+            return {**identity,'permissions':['agent.use','documents.write']}
         if method=='POST' and path=='/api/documents':
-            writes.append(kwargs);return {'id':123}
+            writes.append(kwargs);return {'id':123,'status':'DRAFT'}
         return await fake_request(self,method,path,**kwargs)
     with patch.object(Business,'request',business),patch.dict(os.environ,{'LLM_MODE':'live','LLM_API_KEY':'test-only','LLM_ROUTING':'supervisor'}),patch('langchain_openai.ChatOpenAI',return_value=DraftModel()),TestClient(app) as client:
         cid=client.post('/agent/conversations',json={'title':'确认自查'},headers=headers()).json()['id']
-        body={'content':'创建入库草稿，商品4，库位3，仓库1，10件','request_id':'stable-request-123'}
+        long_req_id='stable-request-'+'x'*60
+        body={'content':'创建入库草稿，商品4，库位3，仓库1，10件','request_id':long_req_id}
         first=client.post(f'/agent/conversations/{cid}/chat',json=body,headers=headers())
         assert first.status_code==200 and not writes
         events=[json.loads(line[6:]) for line in first.text.splitlines() if line.startswith('data: ')]
         proposal=next(e for e in events if e['type']=='draft_proposal');pid=proposal['proposal_id']
         assert client.post(f'/agent/conversations/{cid}/drafts/{pid}/confirm',headers=headers('b')).status_code==404
-        assert client.post(f'/agent/conversations/{cid}/chat',json=body,headers=headers()).text.count('"replayed": true')==1
+        replayed=client.post(f'/agent/conversations/{cid}/chat',json=body,headers=headers())
+        assert replayed.text.count('"replayed": true')==1
+        assert '"type": "draft_proposal"' in replayed.text
+        assert '"type": "usage"' in replayed.text
+        assert replayed.headers.get('x-accel-buffering')=='no'
         assert client.post(f'/agent/conversations/{cid}/chat',json={**body,'content':'改变数量'},headers=headers()).status_code==409
         for _ in range(2):
             result=client.post(f'/agent/conversations/{cid}/drafts/{pid}/confirm',headers=headers())
@@ -49,6 +57,7 @@ def test_proposal_requires_user_confirmation_and_request_retry_is_replayed():
         assert len(writes)==2 and writes[0]['headers']==writes[1]['headers']=={'Idempotency-Key':'agent:'+pid}
         detail=client.get(f'/agent/conversations/{cid}',headers=headers()).json()
         assert len(detail['messages'])==2
+        assert detail['confirmed_drafts'].get(pid)==123
 
 
 def test_database_lease_coordinates_distinct_python_processes_and_fences_old_owner():
@@ -122,3 +131,70 @@ def test_backend_value_error_details_are_not_streamed_or_persisted():
         assert '"type": "error"' in response.text
         assert marker not in response.text
         assert marker not in client.get(f'/agent/conversations/{cid}',headers=headers()).text
+
+
+def test_produce_event_failure_still_releases_lease_and_stops_heartbeat():
+    from app.main import busy
+    with patch.object(Business,'request',fake_request),patch('app.main._persist_event',side_effect=RuntimeError('db-boom')),TestClient(app) as client:
+        cid=client.post('/agent/conversations',json={'title':'死锁回归'},headers=headers()).json()['id']
+        response=client.post(f'/agent/conversations/{cid}/chat',json={'content':'库存'},headers=headers())
+        assert response.status_code==200
+        assert cid not in busy
+        assert acquire_lease(cid,'after-boom')
+        release_lease(cid,'after-boom')
+
+
+def test_upstream_5xx_and_network_errors_return_503_not_401():
+    import httpx
+    from app.team import BusinessError
+    async def fail_503(self,method,path,**kwargs):
+        raise BusinessError(503)
+    async def fail_net(self,method,path,**kwargs):
+        raise httpx.ConnectError('refused')
+    with patch.object(Business,'request',fail_503),TestClient(app) as client:
+        assert client.get('/agent/conversations',headers=headers()).status_code==503
+    with patch.object(Business,'request',fail_net),TestClient(app) as client:
+        assert client.get('/agent/conversations',headers=headers()).status_code==503
+
+
+def test_query_masters_blocks_path_traversal_and_create_draft_validates_lines_and_permission():
+    from app.team import BusinessError
+    calls=[]
+    class TraversalModel(ScriptedModel):
+        def _generate(self,messages,stop=None,run_manager=None,**kwargs):
+            if isinstance(messages[-1],ToolMessage):
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=str(messages[-1].content)))])
+            if 'inventory_expert' in self.tool_names:
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content='',tool_calls=[{'name':'inventory_expert','args':{'query':'查用户'},'id':'c1'}]))])
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content='',tool_calls=[{'name':'query_masters','args':{'kind':'../users'},'id':'c2'}]))])
+    async def spy_business(self,method,path,**kwargs):
+        calls.append(path)
+        return await fake_request(self,method,path,**kwargs)
+    with patch.object(Business,'request',spy_business),patch.dict(os.environ,{'LLM_MODE':'live','LLM_API_KEY':'test-only','LLM_ROUTING':'supervisor'}),patch('langchain_openai.ChatOpenAI',return_value=TraversalModel()),TestClient(app) as client:
+        cid=client.post('/agent/conversations',json={'title':'越权探测'},headers=headers()).json()['id']
+        client.post(f'/agent/conversations/{cid}/chat',json={'content':'查一下主数据'},headers=headers())
+        assert not any('users' in p for p in calls)
+    # VIEWER without documents.write cannot generate draft proposal
+    with patch.object(Business,'request',fake_request),patch.dict(os.environ,{'LLM_MODE':'live','LLM_API_KEY':'test-only','LLM_ROUTING':'supervisor'}),patch('langchain_openai.ChatOpenAI',return_value=DraftModel()),TestClient(app) as client:
+        cid=client.post('/agent/conversations',json={'title':'只读拒绝草稿'},headers=headers()).json()['id']
+        res=client.post(f'/agent/conversations/{cid}/chat',json={'content':'创建入库草稿，商品4，库位3，仓库1，10件'},headers=headers())
+        assert '"type": "draft_proposal"' not in res.text
+
+
+def test_metrics_handles_invalid_env_and_offline_routes_inbound_document_query():
+    with patch.dict(os.environ,{'LLM_MAX_CALLS_PER_REQUEST':'','LLM_INPUT_PRICE_PER_MILLION':'not-a-number','LLM_OUTPUT_PRICE_PER_MILLION':' '}):
+        meter=UsageMeter()
+        meter.calls.count=1;meter.calls.reported=1
+        meter.tokens.usage_metadata={'m':{'input_tokens':10,'output_tokens':5}}
+        ev=meter.event()
+        assert ev['estimated_cost'] is None and ev['pricing']=='unknown'
+    seen=[]
+    async def doc_business(self,method,path,**kwargs):
+        seen.append((path,kwargs.get('params')))
+        return {'items':[],'total':0}
+    events=[]
+    async def emit(ev):events.append(ev)
+    with patch.dict(os.environ,{'LLM_MODE':'offline','LLM_ROUTING':'hybrid'}),patch.object(Business,'request',doc_business):
+        ans=asyncio.run(run_team('查询入库单据',[{'role':'user','content':'查询入库单据'}],'Bearer a',emit))
+    assert '离线联调结果' in ans
+    assert any(p=='/api/documents/search' and (params or {}).get('kind')=='INBOUND' for p,params in seen)
